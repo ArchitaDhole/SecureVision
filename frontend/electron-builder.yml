@@ -1,0 +1,25 @@
+
+appId: com.securevision.desktop
+productName: SECUREVISION
+
+directories:
+  output: release
+
+files:
+  - electron/**/*
+  - package.json
+
+extraResources:
+  - from: ../dist/securevision_backend
+    to: backend
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: SECUREVISION Setup.${ext}
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

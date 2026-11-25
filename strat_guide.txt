@@ -1,0 +1,12 @@
+Start backend:
+    cd "E:\Archita\Programming\DTI-Security-System"
+    .\.venv\Scripts\Activate.ps1
+    cd backend
+    python -m uvicorn main:app --reload
+
+Start frontend:
+    cd "E:\Archita\Programming\DTI-Security-System\frontend"
+    npm run dev
+
+To delete the rewiew need stuff:
+python -c "import json, shutil; from pathlib import Path; p=Path('events.jsonl'); shutil.copy2(p, p.with_suffix('.backup.jsonl')); lines=p.read_text(encoding='utf-8').splitlines(); kept=[line for line in lines if json.loads(line).get('status') != 'Review Required']; p.write_text('\n'.join(kept)+('\n' if kept else ''), encoding='utf-8'); print('Removed:', len(lines)-len(kept), '| Remaining:', len(kept))"

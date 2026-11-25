@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+opencv-contrib-python==4.11.0.86
+numpy
+firebase-admin
+python-dotenv

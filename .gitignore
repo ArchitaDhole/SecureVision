@@ -1,0 +1,41 @@
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Node
+node_modules/
+
+# Build outputs
+build/
+dist/
+frontend/dist/
+frontend/release/
+
+# Personal data and camera captures
+backend/sface_data/
+backend/captures/
+backend/events.jsonl
+
+# Secrets
+.env
+.env.*
+!.env.example
+*serviceAccount*.json
+firebase-adminsdk*.json
+
+# Temporary files
+*.log
+.DS_Store
+
+
+Application/SECUREVISION/
+
+# Biometric data - never upload
+backend/face_data/
+backend/face_labels.json
+backend/face_model.yml
+backend/events*.jsonl
+backend/tempCodeRunnerFile.py
