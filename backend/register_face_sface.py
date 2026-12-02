@@ -38,7 +38,7 @@ POSITIONS = [
 # REGISTRATION FUNCTION
 # --------------------------------------------------
 
-def register_volunteer(name, consent):
+def register_volunteer(name, consent, camera_index=0):
 
     name = name.strip()
 
@@ -96,7 +96,13 @@ def register_volunteer(name, consent):
     )
 
     # Open camera
-    camera = cv2.VideoCapture(0)
+    if os.name == "nt":
+        camera = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+        if not camera.isOpened():
+            camera.release()
+            camera = cv2.VideoCapture(camera_index)
+    else:
+        camera = cv2.VideoCapture(camera_index)
 
     if not camera.isOpened():
 

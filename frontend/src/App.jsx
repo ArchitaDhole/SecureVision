@@ -56,6 +56,18 @@ function escapeCSV(value) {
 function App() {
   const [events, setEvents] = useState([]);
   const [registeredUsers, setRegisteredUsers] = useState([]);
+  const [emailSettings, setEmailSettings] = useState({
+    enabled: false,
+    recipient: "",
+    smtp_configured: false,
+    ready: false
+  });
+  const [emailBusy, setEmailBusy] = useState(false);
+  const [emailTestBusy, setEmailTestBusy] = useState(false);
+  const [sessions, setSessions] = useState([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [deletingSession, setDeletingSession] = useState("");
+  const [clearingSessions, setClearingSessions] = useState(false);
   const [systemStatus, setSystemStatus] = useState("Connecting...");
   const [cameraActive, setCameraActive] = useState(true);
   const [cameraStreamKey, setCameraStreamKey] = useState(0);
@@ -377,6 +389,121 @@ function App() {
     }
   }, []);
 
+  const fetchEmailSettings = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_URL}/email/settings`, {
+        cache: "no-store"
+      });
+      if (!response.ok) throw new Error("Could not fetch email settings.");
+      const data = await response.json();
+      setEmailSettings((current) => ({ ...current, ...data }));
+    } catch (error) {
+      console.error("Email settings error:", error);
+    }
+  }, []);
+
+  const fetchSessions = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_URL}/sessions`, { cache: "no-store" });
+      if (!response.ok) throw new Error("Could not fetch session history.");
+      const data = await response.json();
+      setSessions(Array.isArray(data) ? data : data.sessions || []);
+    } catch (error) {
+      console.error("Session history error:", error);
+    }
+  }, []);
+
+  async function deleteSession(sessionId) {
+    if (!sessionId || deletingSession || clearingSessions) return;
+    if (!window.confirm("Delete this session record? This cannot be undone.")) return;
+
+    setDeletingSession(sessionId);
+    try {
+      const response = await fetch(
+        `${API_URL}/sessions/${encodeURIComponent(sessionId)}`,
+        { method: "DELETE" }
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not delete session.");
+      setSessions((current) => current.filter((item) => item.session_id !== sessionId));
+      showMessage(data.message || "Session record deleted.", "success");
+    } catch (error) {
+      showMessage(error.message, "error");
+      await fetchSessions();
+    } finally {
+      setDeletingSession("");
+    }
+  }
+
+  async function deleteAllSessions() {
+    if (!sessions.length || clearingSessions || deletingSession) return;
+    if (!window.confirm("Delete ALL session history records, including active session records? This cannot be undone. Event history and registered participants will remain unchanged.")) return;
+
+    setClearingSessions(true);
+    try {
+      const response = await fetch(`${API_URL}/sessions`, { method: "DELETE" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not clear session history.");
+      setSessions([]);
+      showMessage(data.message || "All session history records deleted.", "success");
+    } catch (error) {
+      showMessage(error.message, "error");
+      await fetchSessions();
+    } finally {
+      setClearingSessions(false);
+    }
+  }
+
+  async function saveEmailSettings(event) {
+    event.preventDefault();
+    if (emailBusy) return;
+    setEmailBusy(true);
+    try {
+      const response = await fetch(`${API_URL}/email/settings`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: Boolean(emailSettings.enabled),
+          recipient: String(emailSettings.recipient || "").trim()
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not save email settings.");
+      setEmailSettings((current) => ({ ...current, ...data }));
+      showMessage(data.message || "Email settings saved.", "success");
+    } catch (error) {
+      showMessage(error.message, "error");
+    } finally {
+      setEmailBusy(false);
+    }
+  }
+
+  async function sendTestEmail() {
+    if (emailTestBusy) return;
+    setEmailTestBusy(true);
+    try {
+      const response = await fetch(`${API_URL}/email/test`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Test email could not be sent.");
+      showMessage(data.message || "Test email sent successfully.", "success");
+    } catch (error) {
+      showMessage(error.message, "error");
+    } finally {
+      setEmailTestBusy(false);
+      fetchEmailSettings();
+    }
+  }
+
+  function formatObservedDuration(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const remainingSeconds = total % 60;
+    if (hours) return `${hours}h ${minutes}m ${remainingSeconds}s`;
+    if (minutes) return `${minutes}m ${remainingSeconds}s`;
+    return `${remainingSeconds}s`;
+  }
+
   const refreshDashboard = useCallback(async () => {
     setRefreshing(true);
 
@@ -387,7 +514,9 @@ function App() {
         fetchEvents(),
         fetchRegisteredUsers(),
         fetchCaptureMode(),
-        fetchSystemHealth()
+        fetchSystemHealth(),
+        fetchEmailSettings(),
+        fetchSessions()
       ]);
     } finally {
       const elapsed = Date.now() - startTime;
@@ -400,7 +529,9 @@ function App() {
     fetchEvents,
     fetchRegisteredUsers,
     fetchCaptureMode,
-    fetchSystemHealth
+    fetchSystemHealth,
+    fetchEmailSettings,
+    fetchSessions
   ]);
 
   useEffect(() => {
@@ -411,6 +542,8 @@ function App() {
       fetchRegisteredUsers();
       fetchCaptureMode();
       fetchSystemHealth();
+      fetchEmailSettings();
+      fetchSessions();
     }, 5000);
 
     return () => clearInterval(interval);
@@ -419,7 +552,9 @@ function App() {
     fetchEvents,
     fetchRegisteredUsers,
     fetchCaptureMode,
-    fetchSystemHealth
+    fetchSystemHealth,
+    fetchEmailSettings,
+    fetchSessions
   ]);
 
   useEffect(() => {
@@ -964,7 +1099,9 @@ function App() {
     ["users", "♙", "Registered Users"],
     ["analytics", "▥", "Analytics"],
     ["health", "⌁", "System Health"],
-    ["events", "▤", "Event History"]
+    ["events", "▤", "Event History"],
+    ["sessions", "◷", "Session History"],
+    ["email", "✉", "Email Alerts"]
   ];
 
   return (
@@ -1559,6 +1696,150 @@ function App() {
                 </div>
               )}
             </div>
+          </section>
+
+          <section id="email" className="content-section">
+            <div className="section-heading">
+              <div>
+                <p className="section-eyebrow">NOTIFICATION SETTINGS</p>
+                <h2>Email Alerts</h2>
+              </div>
+              <span className={`live-badge`}>
+                <span className={`status-dot ${emailSettings.ready ? "online" : "offline"}`} />
+                {emailSettings.ready ? " EMAIL READY" : " NOT READY"}
+              </span>
+            </div>
+
+            <div className="health-details-card" style={{ padding: 22 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 18 }}>
+                <div className="health-card" style={{ flex: "1 1 180px" }}>
+                  <span className={`health-indicator ${emailSettings.smtp_configured ? "healthy" : "unhealthy"}`} />
+                  <div><span>SMTP CONNECTION</span><strong>{emailSettings.smtp_configured ? "Configured" : "Not configured"}</strong></div>
+                </div>
+                <div className="health-card" style={{ flex: "1 1 180px" }}>
+                  <span className={`health-indicator ${emailSettings.enabled ? "healthy" : "idle"}`} />
+                  <div><span>EMAIL NOTIFICATIONS</span><strong>{emailSettings.enabled ? "Enabled" : "Disabled"}</strong></div>
+                </div>
+              </div>
+
+              <form onSubmit={saveEmailSettings} style={{ display: "grid", gap: 16, maxWidth: 680 }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 10, color: "#e5e7eb", fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(emailSettings.enabled)}
+                    onChange={(event) => setEmailSettings((current) => ({ ...current, enabled: event.target.checked }))}
+                    style={{ width: 17, height: 17, accentColor: "#22d3ee" }}
+                  />
+                  Enable automatic email alerts for new unmatched-face sessions
+                </label>
+
+                <label style={{ display: "grid", gap: 7, color: "#aab6c8", fontSize: 13 }}>
+                  Alert recipient email
+                  <input
+                    type="email"
+                    required
+                    value={emailSettings.recipient || ""}
+                    onChange={(event) => setEmailSettings((current) => ({ ...current, recipient: event.target.value }))}
+                    placeholder="name@example.com"
+                    style={{ width: "100%", boxSizing: "border-box", background: "#0b1220", color: "#f3f4f6", border: "1px solid rgba(148,163,184,.25)", borderRadius: 8, padding: "12px 13px", outline: "none" }}
+                  />
+                </label>
+
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                  <button className="review-button" type="submit" disabled={emailBusy}>
+                    {emailBusy ? "Saving..." : "Save Email Settings"}
+                  </button>
+                  <button className="review-button" type="button" onClick={sendTestEmail} disabled={emailTestBusy || !emailSettings.smtp_configured || !emailSettings.recipient}>
+                    {emailTestBusy ? "Sending..." : "Send Test Email"}
+                  </button>
+                </div>
+                <p className="form-note" style={{ margin: 0 }}>SMTP credentials remain in the local backend configuration file and are never displayed here.</p>
+              </form>
+            </div>
+          </section>
+
+          <section id="sessions" className="content-section">
+            <div className="section-heading">
+              <div>
+                <p className="section-eyebrow">TRACKING RECORDS</p>
+                <h2>Session History</h2>
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button className="review-button" onClick={async () => { setSessionsLoading(true); await fetchSessions(); setSessionsLoading(false); }} disabled={sessionsLoading || clearingSessions || Boolean(deletingSession)}>
+                  {sessionsLoading ? "Refreshing..." : "Refresh Sessions"}
+                </button>
+                <button
+                  type="button"
+                  onClick={deleteAllSessions}
+                  disabled={!sessions.length || clearingSessions || Boolean(deletingSession)}
+                  style={{ border: "1px solid rgba(248,113,113,.45)", background: "rgba(127,29,29,.22)", color: "#fca5a5", borderRadius: 7, padding: "9px 13px", cursor: sessions.length ? "pointer" : "not-allowed", opacity: sessions.length ? 1 : .45, fontWeight: 600 }}
+                >
+                  {clearingSessions ? "Deleting..." : "Clear All Sessions"}
+                </button>
+              </div>
+            </div>
+
+            <p className="welcome-description" style={{ marginBottom: 18 }}>Each session represents one continuous camera-observed period. Duration is approximate and does not establish a person's identity or intent.</p>
+
+            {sessions.length === 0 ? (
+              <div className="empty-state">No tracking sessions recorded yet.</div>
+            ) : (
+              <div style={{ display: "grid", gap: 14 }}>
+                {sessions.map((session) => (
+                  <article className="health-details-card" key={session.session_id} style={{ padding: 20 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 15 }}>
+                      <div>
+                        <h3 style={{ margin: 0, color: "#e5e7eb" }}>Session {String(session.session_id || "").slice(0, 8)}</h3>
+                        <p className="form-note" style={{ margin: "5px 0 0" }}>{session.session_id || "Session ID unavailable"}</p>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 9, flexWrap: "wrap" }}>
+                        <span className={`event-status ${session.status === "Active" ? "pending" : "reviewed"}`}>{session.status || "Unknown"}</span>
+                        <button
+                          type="button"
+                          onClick={() => deleteSession(session.session_id)}
+                          disabled={deletingSession === session.session_id || clearingSessions || Boolean(deletingSession)}
+                          style={{ border: "1px solid rgba(248,113,113,.4)", background: "rgba(127,29,29,.18)", color: "#fca5a5", borderRadius: 6, padding: "7px 10px", cursor: "pointer", fontSize: 12, fontWeight: 600, opacity: deletingSession && deletingSession !== session.session_id ? .5 : 1 }}
+                        >
+                          {deletingSession === session.session_id ? "Deleting..." : "Delete Session"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12 }}>
+                      {[
+                        ["First detected", session.first_detected_at],
+                        ["Last observed", session.last_seen_at],
+                        ["Departed", session.departed_at],
+                        ["Observed duration", formatObservedDuration(session.observed_duration_seconds)],
+                        ["Emails sent", session.notification_count ?? 0],
+                        ["Email status", session.notification_status || "Not recorded"]
+                      ].map(([label, value]) => (
+                        <div key={label} style={{ background: "rgba(15,23,42,.55)", border: "1px solid rgba(148,163,184,.12)", borderRadius: 8, padding: 12 }}>
+                          <span style={{ display: "block", color: "#8190a5", fontSize: 11, textTransform: "uppercase", letterSpacing: ".07em", marginBottom: 6 }}>{label}</span>
+                          <strong style={{ color: "#e5e7eb", fontSize: 13, overflowWrap: "anywhere" }}>
+                            {label === "First detected" || label === "Last observed" || label === "Departed" ? (value ? formatDate(value) : "—") : value}
+                          </strong>
+                        </div>
+                      ))}
+                    </div>
+
+                    {Array.isArray(session.notification_history) && session.notification_history.length > 0 && (
+                      <div style={{ marginTop: 16 }}>
+                        <h4 style={{ color: "#cbd5e1", margin: "0 0 9px", fontSize: 13 }}>Email delivery history</h4>
+                        <div style={{ display: "grid", gap: 7 }}>
+                          {session.notification_history.map((item, index) => (
+                            <div key={`${session.session_id}-${index}`} style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, padding: "9px 11px", background: "rgba(15,23,42,.45)", borderRadius: 7, fontSize: 12 }}>
+                              <span style={{ color: "#cbd5e1" }}>{item.type || "Notification"} · {formatDate(item.timestamp)}</span>
+                              <span style={{ color: item.status === "Sent" ? "#4ade80" : "#fbbf24" }}>{item.status || "Unknown"}{item.details ? ` · ${item.details}` : ""}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            )}
           </section>
 
           <section id="analytics" className="content-section">

@@ -1,11 +1,11 @@
 Start backend:
-    cd "E:\Archita\Programming\DTI-Security-System"
+    cd "E:\Archita\Programming\SecureVision"
     .\.venv\Scripts\Activate.ps1
     cd backend
     python -m uvicorn main:app --reload
 
 Start frontend:
-    cd "E:\Archita\Programming\DTI-Security-System\frontend"
+    cd "E:\Archita\Programming\SecureVision\frontend"
     npm run dev
 
 To delete the rewiew need stuff:

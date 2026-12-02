@@ -18,6 +18,8 @@ MODEL_DIR = RESOURCE_DIR / "models"
 
 CAPTURE_DIR = DATA_DIR / "captures"
 LOG_PATH = DATA_DIR / "events.jsonl"
+SESSIONS_LOG_PATH = DATA_DIR / "sessions.json"
+CAMERA_SETTINGS_FILE = DATA_DIR / "camera_settings.json"
 
 EMBEDDINGS_FILE = DATA_DIR / "embeddings.npz"
 LABELS_FILE = DATA_DIR / "labels.json"

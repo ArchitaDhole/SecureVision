@@ -3,7 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, FileResponse
 from datetime import datetime
 from pathlib import Path
-from threading import Lock, Event
+from threading import Lock, Event, Thread
+from queue import Queue
+from email.message import EmailMessage
+import smtplib
+import os
 import json
 import cv2
 import numpy as np
@@ -12,6 +16,7 @@ import math
 import uuid
 import sys
 from fastapi.staticfiles import StaticFiles
+from dotenv import load_dotenv
 
 try:
     import winsound
@@ -22,7 +27,7 @@ from register_face_sface import register_volunteer
 
 app = FastAPI(
     title="SECUREVISION",
-    description="AI-Based CCTV Security Monitoring System",
+    description="CCTV Security Monitoring and Unverified Face Review System",
     version="3.0.0"
 )
 
@@ -47,6 +52,7 @@ from app_paths import (
     EMBEDDINGS_FILE,
     LABELS_FILE,
     USER_METADATA_FILE,
+    SESSIONS_LOG_PATH,
 )
 
 if getattr(sys, "frozen", False):
@@ -59,15 +65,53 @@ else:
     )
 
 SIMILARITY_THRESHOLD = 0.50
-TRACK_TIMEOUT = 2.0
+ABSENCE_GRACE_SECONDS = 3.0
 UNKNOWN_CONFIRMATION = 1.5
 MIN_MATCH_DISTANCE = 60
-ALERT_COOLDOWN_SECONDS = 2.5
 CAMERA_RECONNECT_LIMIT = 3
 CAMERA_RECONNECT_DELAY = 1.0
+CAMERA_SCAN_LIMIT = 10
+SESSION_PERSIST_INTERVAL = 1.0
+CAMERA_SETTINGS_PATH = DATA_DIR / "camera_settings.json"
+EMAIL_ENV_PATH = DATA_DIR / "email.env"
+EMAIL_SETTINGS_PATH = DATA_DIR / "email_settings.json"
+EMAIL_QUEUE = Queue()
+email_settings_lock = Lock()
+email_worker_thread = None
+
+# SMTP credentials are loaded from a private local file outside the source tree.
+load_dotenv(EMAIL_ENV_PATH, override=False)
+
+
+def load_selected_camera():
+    if CAMERA_SETTINGS_PATH.exists():
+        try:
+            with open(CAMERA_SETTINGS_PATH, "r", encoding="utf-8") as file:
+                settings = json.load(file)
+            index = int(settings.get("camera_index", 0))
+            return max(0, min(index, CAMERA_SCAN_LIMIT - 1))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    return 0
+
+
+def save_selected_camera(index):
+    global selected_camera_index
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    temp_path = CAMERA_SETTINGS_PATH.with_suffix(".tmp")
+    with open(temp_path, "w", encoding="utf-8") as file:
+        json.dump({"camera_index": index}, file, indent=4)
+    temp_path.replace(CAMERA_SETTINGS_PATH)
+    selected_camera_index = index
+
+
+selected_camera_index = load_selected_camera()
 
 camera_lock = Lock()
 events_lock = Lock()
+sessions_lock = Lock()
+deleted_session_ids_lock = Lock()
+deleted_session_ids = set()
 capture_lock = Lock()
 camera_stop_event = Event()
 capture_enabled = False
@@ -188,6 +232,431 @@ def append_event(event):
         write_events(events)
     return event
 
+
+# -------------------- EMAIL NOTIFICATION SERVICE --------------------
+
+def get_smtp_config():
+    username = os.getenv("SECUREVISION_SMTP_USERNAME", "").strip()
+    password = os.getenv("SECUREVISION_SMTP_PASSWORD", "").strip()
+    host = os.getenv("SECUREVISION_SMTP_HOST", "smtp.gmail.com").strip()
+    port_text = os.getenv("SECUREVISION_SMTP_PORT", "465").strip()
+    sender = os.getenv("SECUREVISION_SMTP_FROM", username).strip()
+
+    try:
+        port = int(port_text)
+    except ValueError:
+        port = 465
+
+    return {
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+        "sender": sender,
+        "configured": bool(host and username and password and sender and 1 <= port <= 65535)
+    }
+
+
+def read_email_settings():
+    defaults = {
+        "enabled": False,
+        "recipient": "",
+    }
+
+    if not EMAIL_SETTINGS_PATH.exists():
+        return defaults
+
+    try:
+        with open(EMAIL_SETTINGS_PATH, "r", encoding="utf-8") as file:
+            stored = json.load(file)
+        if not isinstance(stored, dict):
+            return defaults
+        defaults.update({
+            "enabled": stored.get("enabled", False) is True,
+            "recipient": str(stored.get("recipient", "")).strip()
+        })
+        return defaults
+    except (OSError, json.JSONDecodeError):
+        return defaults
+
+
+def write_email_settings(settings):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    temporary_path = EMAIL_SETTINGS_PATH.with_suffix(".tmp")
+    with open(temporary_path, "w", encoding="utf-8") as file:
+        json.dump(settings, file, indent=4)
+    temporary_path.replace(EMAIL_SETTINGS_PATH)
+
+
+def email_configuration_status():
+    smtp = get_smtp_config()
+    settings = read_email_settings()
+    return {
+        "enabled": settings["enabled"],
+        "recipient": settings["recipient"],
+        "smtp_configured": smtp["configured"],
+        "smtp_host": smtp["host"] if smtp["configured"] else None,
+        "smtp_port": smtp["port"] if smtp["configured"] else None,
+        "sender": smtp["sender"] if smtp["configured"] else None,
+        "ready": bool(
+            settings["enabled"]
+            and settings["recipient"]
+            and smtp["configured"]
+        )
+    }
+
+
+def send_email_message(subject, body, recipient, attachment_filename=None):
+    smtp = get_smtp_config()
+    if not smtp["configured"]:
+        raise RuntimeError(
+            "SMTP is not configured. Add the sender credentials to email.env."
+        )
+
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = smtp["sender"]
+    message["To"] = recipient
+    message.set_content(body)
+
+    # Attach only a consent-enabled review screenshot stored inside CAPTURE_DIR.
+    # A missing/deleted screenshot does not prevent the email from being sent.
+    if attachment_filename:
+        safe_name = Path(str(attachment_filename)).name
+        if safe_name == str(attachment_filename) and safe_name.lower().endswith(".jpg"):
+            attachment_path = CAPTURE_DIR / safe_name
+            try:
+                if attachment_path.is_file() and attachment_path.resolve().parent == CAPTURE_DIR.resolve():
+                    with open(attachment_path, "rb") as image_file:
+                        message.add_attachment(
+                            image_file.read(),
+                            maintype="image",
+                            subtype="jpeg",
+                            filename=safe_name
+                        )
+            except OSError as error:
+                print("Could not attach review screenshot:", error)
+
+    if smtp["port"] == 465:
+        with smtplib.SMTP_SSL(
+            smtp["host"], smtp["port"], timeout=20
+        ) as server:
+            server.login(smtp["username"], smtp["password"])
+            server.send_message(message)
+    else:
+        with smtplib.SMTP(
+            smtp["host"], smtp["port"], timeout=20
+        ) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(smtp["username"], smtp["password"])
+            server.send_message(message)
+
+
+def build_session_email(session, notification_type):
+    duration = max(0.0, float(session.get("observed_duration_seconds", 0.0)))
+    minutes, seconds = divmod(int(duration), 60)
+    duration_text = f"{minutes} min {seconds} sec"
+
+    subject_label = "Unverified face detected"
+
+    body = (
+        "SECUREVISION - CCTV Security Monitoring\n\n"
+        f"{subject_label}\n"
+        f"Session ID: {session.get('session_id', 'Unavailable')}\n"
+        f"First detected: {session.get('first_detected_at', 'Unavailable')}\n"
+        f"Last observed: {session.get('last_seen_at', 'Unavailable')}\n"
+        f"Observed duration so far: {duration_text}\n"
+        f"Session status: {session.get('status', 'Unknown')}\n\n"
+        "Please review the event in the SECUREVISION dashboard. "
+        "An unmatched face is not proof of identity or wrongdoing; "
+        "camera angle, lighting, or an unregistered volunteer may affect "
+        "the result. Human review is required.\n"
+    )
+    return f"SECUREVISION: {subject_label}", body
+
+
+def save_notification_result(session_id, session_reference, notification_type, success, error=None):
+    now = datetime.now()
+    with sessions_lock:
+        sessions = read_sessions()
+        stored_session = next(
+            (
+                item for item in sessions
+                if item.get("session_id") == session_id
+            ),
+            None
+        )
+
+        if stored_session is None:
+            return
+
+        history = stored_session.setdefault("notification_history", [])
+        history.append({
+            "type": notification_type,
+            "timestamp": now.isoformat(),
+            "status": "Sent" if success else "Failed",
+            "details": None if success else str(error)[:240]
+        })
+        stored_session["notification_attempt_count"] = (
+            int(stored_session.get("notification_attempt_count", 0)) + 1
+        )
+
+        if success:
+            stored_session["notification_count"] = (
+                int(stored_session.get("notification_count", 0)) + 1
+            )
+            stored_session["notification_status"] = "Sent"
+            stored_session["last_notification_at"] = now.isoformat()
+        else:
+            stored_session["notification_status"] = "Failed"
+        stored_session["notification_pending"] = False
+
+        temporary_path = SESSIONS_LOG_PATH.with_suffix(".tmp")
+        with open(temporary_path, "w", encoding="utf-8") as file:
+            json.dump(sessions, file, indent=4)
+        temporary_path.replace(SESSIONS_LOG_PATH)
+
+        if session_reference is not None:
+            session_reference.update({
+                key: stored_session.get(key)
+                for key in (
+                    "notification_count",
+                    "notification_attempt_count",
+                    "notification_status",
+                    "notification_history",
+                    "last_notification_at",
+                    "notification_pending"
+                )
+            })
+
+
+def email_worker():
+    while True:
+        job = EMAIL_QUEUE.get()
+        email_sent = False
+        try:
+            subject, body = build_session_email(
+                job["session"], job["notification_type"]
+            )
+            send_email_message(
+                subject,
+                body,
+                job["recipient"],
+                job["session"].get("capture_filename")
+            )
+            email_sent = True
+            print(
+                f"Email notification sent for session {job['session_id']}."
+            )
+        except Exception as error:
+            print("Email notification failed:", error)
+        finally:
+            # A history-file failure must never terminate this worker thread.
+            try:
+                save_notification_result(
+                    job["session_id"],
+                    job.get("session_reference"),
+                    job["notification_type"],
+                    email_sent,
+                    None if email_sent else "Email delivery failed; check backend log."
+                )
+            except Exception as history_error:
+                print("Could not save email notification history:", history_error)
+                reference = job.get("session_reference")
+                if reference is not None:
+                    reference["notification_pending"] = False
+                    reference["notification_status"] = (
+                        "Sent; history save failed" if email_sent
+                        else "Failed; history save failed"
+                    )
+            finally:
+                EMAIL_QUEUE.task_done()
+
+
+def queue_session_notification(session, notification_type):
+    """Queue email work without allowing a persistence error to break video."""
+    settings = read_email_settings()
+    smtp = get_smtp_config()
+
+    if not settings["enabled"]:
+        session["notification_status"] = "Disabled"
+        return False
+
+    if not settings["recipient"] or not smtp["configured"]:
+        session["notification_status"] = "Not configured"
+        return False
+
+    if session.get("notification_pending"):
+        return False
+
+    previous_state = {
+        key: session.get(key)
+        for key in (
+            "notification_pending",
+            "notification_status",
+        )
+    }
+
+    try:
+        session["notification_pending"] = True
+        session["notification_status"] = "Queued"
+
+        # Persist before queueing, but isolate any disk error from camera code.
+        save_session(session, preserve_notification_state=False)
+        EMAIL_QUEUE.put({
+            "session_id": session["session_id"],
+            "session": session.copy(),
+            "session_reference": session,
+            "notification_type": notification_type,
+            "recipient": settings["recipient"]
+        })
+        return True
+    except Exception as error:
+        for key, value in previous_state.items():
+            if value is None:
+                session.pop(key, None)
+            else:
+                session[key] = value
+        session["notification_pending"] = False
+        session["notification_status"] = "Queue failed"
+        print("Could not queue email notification:", error)
+        return False
+
+
+
+def start_email_worker():
+    global email_worker_thread
+    if email_worker_thread is None or not email_worker_thread.is_alive():
+        email_worker_thread = Thread(
+            target=email_worker,
+            name="SECUREVISION-EmailWorker",
+            daemon=True
+        )
+        email_worker_thread.start()
+
+
+@app.on_event("startup")
+def initialize_email_worker():
+    start_email_worker()
+
+
+# -------------------- UNVERIFIED-PERSON SESSIONS --------------------
+
+def read_sessions():
+    if not SESSIONS_LOG_PATH.exists():
+        return []
+    try:
+        with open(SESSIONS_LOG_PATH, "r", encoding="utf-8") as file:
+            data = json.load(file)
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+def write_sessions(sessions):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    temp_path = SESSIONS_LOG_PATH.with_suffix(".tmp")
+    with open(temp_path, "w", encoding="utf-8") as file:
+        json.dump(sessions, file, indent=4)
+    temp_path.replace(SESSIONS_LOG_PATH)
+
+def save_session(session, preserve_notification_state=True):
+    with sessions_lock:
+        # A session deleted from the dashboard must not be recreated by the
+        # still-running camera tracker when it next updates its duration.
+        with deleted_session_ids_lock:
+            if session.get("session_id") in deleted_session_ids:
+                return
+        sessions = read_sessions()
+        protected_fields = (
+            "notification_count",
+            "notification_attempt_count",
+            "notification_status",
+            "notification_history",
+            "last_notification_at",
+            "notification_pending"
+        )
+        for index, existing in enumerate(sessions):
+            if existing.get("session_id") == session["session_id"]:
+                updated = session.copy()
+                if preserve_notification_state:
+                    for field in protected_fields:
+                        if field in existing:
+                            updated[field] = existing[field]
+                sessions[index] = updated
+                session.update({
+                    field: updated[field]
+                    for field in protected_fields
+                    if field in updated
+                })
+                break
+        else:
+            sessions.append(session.copy())
+        write_sessions(sessions)
+
+def start_tracking_session(track, score, frame, bbox):
+    now = datetime.now()
+    session = {
+        "session_id": str(uuid.uuid4()),
+        "first_detected_at": datetime.fromtimestamp(track["unknown_since"]).isoformat(),
+        "last_seen_at": now.isoformat(),
+        "departed_at": None,
+        "observed_duration_seconds": 0.0,
+        "status": "Active",
+        "notification_count": 0,
+        "notification_attempt_count": 0,
+        "notification_status": "Not configured",
+        "notification_history": [],
+        "notification_pending": False,
+    }
+    track["session"] = session
+    track["last_session_save_at"] = time.time()
+
+    # Keep disk writes out of the high-frequency camera-frame path where possible.
+    save_session(session)
+    event = log_review_event(score, frame, bbox, session["session_id"])
+    track["event_id"] = event["id"]
+    session["capture_filename"] = event.get("capture_filename")
+    queue_session_notification(session, "Initial alert")
+    save_session(session, preserve_notification_state=False)
+    return session
+
+
+def update_tracking_session(track, now):
+    """Update observed duration only; duration tracking only."""
+    session = track.get("session")
+    if not session or session.get("status") != "Active":
+        return
+
+    session["last_seen_at"] = datetime.fromtimestamp(now).isoformat()
+    session["observed_duration_seconds"] = round(
+        max(0.0, now - track["unknown_since"]), 1
+    )
+
+    # Do not perform SMTP-related work on the camera
+    # thread. Persist duration at a limited rate, with errors isolated.
+    last_saved_at = track.get("last_session_save_at", 0.0)
+    if now - last_saved_at >= SESSION_PERSIST_INTERVAL:
+        try:
+            save_session(session)
+            track["last_session_save_at"] = now
+        except Exception as error:
+            print("Could not update session history:", error)
+
+
+def end_tracking_session(track, ended_at=None):
+    session = track.get("session")
+    if not session or session.get("status") != "Active":
+        return
+    ended_at = time.time() if ended_at is None else ended_at
+    session["departed_at"] = datetime.fromtimestamp(ended_at).isoformat()
+    session["last_seen_at"] = datetime.fromtimestamp(track["last_seen"]).isoformat()
+    session["observed_duration_seconds"] = round(
+        max(0.0, track["last_seen"] - track["unknown_since"]), 1
+    )
+    session["status"] = "Ended"
+    save_session(session)
 
 # -------------------- SCREENSHOTS --------------------
 
@@ -348,13 +817,219 @@ def get_capture(filename: str):
     return FileResponse(filepath, media_type="image/jpeg", filename=filename)
 
 
+@app.get("/sessions")
+def get_sessions():
+    with sessions_lock:
+        sessions = read_sessions()
+    sessions.sort(key=lambda item: item.get("first_detected_at", ""), reverse=True)
+    return {"total_sessions": len(sessions), "sessions": sessions}
+
+
+@app.delete("/sessions/{session_id}")
+def delete_session(session_id: str):
+    """Delete one session record without allowing the live tracker to recreate it."""
+    with sessions_lock:
+        sessions = read_sessions()
+        remaining = [
+            session for session in sessions
+            if session.get("session_id") != session_id
+        ]
+        if len(remaining) == len(sessions):
+            raise HTTPException(status_code=404, detail="Session not found.")
+
+        with deleted_session_ids_lock:
+            deleted_session_ids.add(session_id)
+        write_sessions(remaining)
+
+    return {"success": True, "message": "Session record deleted."}
+
+
+@app.delete("/sessions")
+def delete_all_sessions():
+    """Clear all session records, including active records, safely."""
+    with sessions_lock:
+        sessions = read_sessions()
+        deleted_ids = [
+            str(session.get("session_id"))
+            for session in sessions
+            if session.get("session_id")
+        ]
+        with deleted_session_ids_lock:
+            deleted_session_ids.update(deleted_ids)
+        write_sessions([])
+
+    return {
+        "success": True,
+        "deleted_sessions": len(sessions),
+        "message": "All session history records deleted. Existing tracking sessions will not recreate these records."
+    }
+
+
+@app.delete("/email/history")
+def clear_email_history():
+    """Clear notification history/counters while retaining all session records."""
+    cleared_sessions = 0
+    with sessions_lock:
+        sessions = read_sessions()
+        for session in sessions:
+            if session.get("notification_history") or session.get("notification_attempt_count", 0) or session.get("notification_count", 0):
+                cleared_sessions += 1
+            session["notification_history"] = []
+            session["notification_count"] = 0
+            session["notification_attempt_count"] = 0
+            session["last_notification_at"] = None
+            if not session.get("notification_pending"):
+                session["notification_status"] = "No history"
+        write_sessions(sessions)
+
+    return {
+        "success": True,
+        "cleared_sessions": cleared_sessions,
+        "message": "Stored email history cleared. Session records were retained."
+    }
+
+
+@app.get("/email/settings")
+def get_email_settings():
+    return email_configuration_status()
+
+
+@app.put("/email/settings")
+def update_email_settings(data: dict):
+    recipient = str(data.get("recipient", "")).strip()
+    enabled = data.get("enabled", False)
+    settings = {
+        "enabled": enabled,
+        "recipient": recipient
+    }
+    with email_settings_lock:
+        write_email_settings(settings)
+
+    return {
+        "success": True,
+        "message": "Email notification settings saved.",
+        **email_configuration_status()
+    }
+
+
+@app.post("/email/test")
+def send_test_email():
+    settings = read_email_settings()
+    if not settings["recipient"]:
+        raise HTTPException(400, "Set a recipient email address first.")
+    if not get_smtp_config()["configured"]:
+        raise HTTPException(
+            400,
+            "SMTP is not configured. Add the sender credentials to email.env."
+        )
+
+    try:
+        send_email_message(
+            "SECUREVISION test email",
+            (
+                "This is a test email from SECUREVISION.\n\n"
+                "If you received this message, SMTP email delivery is working."
+            ),
+            settings["recipient"]
+        )
+    except Exception as error:
+        raise HTTPException(502, f"Test email failed: {str(error)[:240]}")
+
+    return {
+        "success": True,
+        "message": f"Test email sent to {settings['recipient']}."
+    }
+
+
 # -------------------- CAMERA CONTROL --------------------
+
+@app.get("/cameras")
+def get_available_cameras():
+    if not camera_lock.acquire(blocking=False):
+        raise HTTPException(
+            409,
+            "The camera is busy. Stop monitoring or registration before refreshing."
+        )
+
+    cameras = []
+    try:
+        for index in range(CAMERA_SCAN_LIMIT):
+            camera = create_camera_capture(index)
+            if camera is None:
+                continue
+            try:
+                success, frame = camera.read()
+                if success and frame is not None:
+                    cameras.append({
+                        "index": index,
+                        "name": f"Camera {index}",
+                        "available": True,
+                        "width": int(camera.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                        "height": int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    })
+            finally:
+                camera.release()
+    finally:
+        camera_lock.release()
+
+    return {
+        "total_cameras": len(cameras),
+        "selected_camera": selected_camera_index,
+        "cameras": cameras
+    }
+
+
+@app.post("/camera/select")
+def select_camera(data: dict):
+    index = data.get("camera_index")
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise HTTPException(400, "Camera index must be an integer.")
+    if index < 0 or index >= CAMERA_SCAN_LIMIT:
+        raise HTTPException(
+            400,
+            f"Camera index must be between 0 and {CAMERA_SCAN_LIMIT - 1}."
+        )
+
+    if not camera_lock.acquire(blocking=False):
+        raise HTTPException(
+            409,
+            "Stop monitoring or registration before switching cameras."
+        )
+
+    camera = None
+    try:
+        camera = create_camera_capture(index)
+        if camera is None or not camera.isOpened():
+            raise HTTPException(
+                400,
+                f"Camera {index} could not be opened. Check its connection."
+            )
+
+        success, frame = camera.read()
+        if not success or frame is None:
+            raise HTTPException(
+                400,
+                f"Camera {index} opened but did not provide a video frame."
+            )
+
+        save_selected_camera(index)
+        return {
+            "success": True,
+            "selected_camera": index,
+            "message": f"Camera {index} selected successfully."
+        }
+    finally:
+        if camera is not None:
+            camera.release()
+        camera_lock.release()
+
 
 @app.get("/camera/status")
 def get_camera_status():
     return {
         "camera_in_use": camera_lock.locked(),
         "stop_requested": camera_stop_event.is_set(),
+        "selected_camera": selected_camera_index,
         "status": (
             "Stopping" if camera_stop_event.is_set()
             else "Active" if camera_lock.locked()
@@ -608,7 +1283,7 @@ def recognize_face(face, resized):
 
 # -------------------- REVIEW EVENT + DEDUPLICATION --------------------
 
-def log_review_event(score, frame, bbox):
+def log_review_event(score, frame, bbox, session_id=None):
     capture_filename = save_review_capture(frame, bbox)
     rounded_score = round(float(score), 3)
 
@@ -618,7 +1293,8 @@ def log_review_event(score, frame, bbox):
         "similarity": rounded_score,
         "score_type": "SFace cosine similarity",
         "timestamp": datetime.now().isoformat(),
-        "capture_filename": capture_filename
+        "capture_filename": capture_filename,
+        "session_id": session_id
     }
 
     append_event(event)
@@ -626,60 +1302,38 @@ def log_review_event(score, frame, bbox):
     return event
 
 
-def is_recent_same_area_alert(bbox, recent_alerts, now):
-    """Spatial/time cooldown only; it does not identify or track a person."""
-    center = get_center(bbox)
-    _, _, width, height = bbox
-    diagonal = math.hypot(width, height)
-
-    for previous in recent_alerts:
-        if now - previous["time"] > ALERT_COOLDOWN_SECONDS:
-            continue
-
-        old_center = previous["center"]
-        old_diagonal = previous["diagonal"]
-        distance = math.hypot(
-            center[0] - old_center[0],
-            center[1] - old_center[1]
-        )
-
-        size_ratio = diagonal / max(old_diagonal, 1)
-        nearby = distance <= max(35, 0.35 * max(diagonal, old_diagonal))
-
-        if nearby and 0.65 <= size_ratio <= 1.55:
-            return True
-
-    return False
-
-
-def remember_alert_area(bbox, recent_alerts, now):
-    center = get_center(bbox)
-    _, _, width, height = bbox
-    recent_alerts.append({
-        "center": center,
-        "diagonal": math.hypot(width, height),
-        "time": now
-    })
-    recent_alerts[:] = [
-        item for item in recent_alerts
-        if now - item["time"] <= ALERT_COOLDOWN_SECONDS
-    ]
-
-
 # -------------------- CAMERA STREAM --------------------
 
-def open_camera_with_retries():
+def create_camera_capture(camera_index):
+    # Try common Windows camera backends, then OpenCV's default backend.
+    for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY):
+        camera = cv2.VideoCapture(camera_index, backend)
+        if camera.isOpened():
+            return camera
+        camera.release()
+    return None
+
+
+def open_camera_with_retries(camera_index=None):
+    if camera_index is None:
+        camera_index = selected_camera_index
+
     for attempt in range(1, CAMERA_RECONNECT_LIMIT + 1):
         if camera_stop_event.is_set():
             return None
 
-        camera = cv2.VideoCapture(0)
-        if camera.isOpened():
-            print(f"Camera connected (attempt {attempt}).")
+        camera = create_camera_capture(camera_index)
+        if camera is not None and camera.isOpened():
+            print(f"Camera {camera_index} connected (attempt {attempt}).")
             return camera
 
-        camera.release()
-        print(f"Camera open attempt {attempt}/{CAMERA_RECONNECT_LIMIT} failed.")
+        if camera is not None:
+            camera.release()
+
+        print(
+            f"Camera {camera_index} open attempt "
+            f"{attempt}/{CAMERA_RECONNECT_LIMIT} failed."
+        )
         if attempt < CAMERA_RECONNECT_LIMIT:
             time.sleep(CAMERA_RECONNECT_DELAY)
 
@@ -708,7 +1362,6 @@ def generate_frames():
         tracks = {}
         next_track_id = 1
         consecutive_read_failures = 0
-        recent_alerts = []
 
         print("Camera monitoring started.")
 
@@ -723,7 +1376,6 @@ def generate_frames():
                 )
                 camera.release()
                 camera = None
-                tracks.clear()
 
                 camera_last_error = (
                     f"Camera read failed {consecutive_read_failures} consecutive times."
@@ -747,20 +1399,34 @@ def generate_frames():
             resized = cv2.resize(frame, (640, 480))
             current_time = time.time()
 
-            detector.setInputSize((640, 480))
-            _, faces = detector.detect(resized)
-
             detections = []
-            if faces is not None:
-                for face in faces:
-                    bbox = face[:4].astype(int)
-                    identity, score = recognize_face(face, resized)
-                    detections.append({
-                        "bbox": bbox,
-                        "identity": identity,
-                        "score": score,
-                        "track_id": None
-                    })
+            try:
+                detector.setInputSize((640, 480))
+                _, faces = detector.detect(resized)
+
+                if faces is not None:
+                    for face in faces:
+                        bbox = face[:4].astype(int)
+                        identity, score = recognize_face(face, resized)
+                        detections.append({
+                            "bbox": bbox,
+                            "identity": identity,
+                            "score": score,
+                            "track_id": None
+                        })
+            except Exception as error:
+                # A single inference failure should not close the MJPEG stream.
+                print("Frame detection error; continuing camera stream:", error)
+                encoded, buffer = cv2.imencode(".jpg", resized)
+                if encoded:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n"
+                        + buffer.tobytes()
+                        + b"\r\n"
+                    )
+                time.sleep(0.04)
+                continue
 
             possible_matches = []
             for detection_index, detection in enumerate(detections):
@@ -802,6 +1468,8 @@ def generate_frames():
                             current_time if detection["identity"] is None else None
                         ),
                         "alert_logged": False,
+                        "session": None,
+                        "event_id": None,
                         "last_score": detection["score"]
                     }
                     detection["track_id"] = track_id
@@ -810,6 +1478,7 @@ def generate_frames():
                     track["bbox"] = detection["bbox"]
                     track["last_seen"] = current_time
                     track["last_score"] = detection["score"]
+                    update_tracking_session(track, current_time)
 
                     if track["identity"] is None and detection["identity"] is not None:
                         track["identity"] = detection["identity"]
@@ -830,22 +1499,18 @@ def generate_frames():
 
                         if not track["alert_logged"]:
                             track["alert_logged"] = True
-
-                            if not is_recent_same_area_alert(
-                                detection["bbox"], recent_alerts, current_time
-                            ):
-                                log_review_event(
-                                    track["last_score"], resized, detection["bbox"]
+                            try:
+                                start_tracking_session(
+                                    track, track["last_score"], resized, detection["bbox"]
                                 )
-                                remember_alert_area(
-                                    detection["bbox"], recent_alerts, current_time
-                                )
-
-                                if winsound is not None:
-                                    try:
-                                        winsound.Beep(1000, 350)
-                                    except (RuntimeError, OSError):
-                                        print("Could not play alert sound.")
+                            except Exception as error:
+                                # Logging/email setup must not take down camera video.
+                                print("Could not create review session:", error)
+                            if winsound is not None:
+                                try:
+                                    winsound.Beep(1000, 350)
+                                except (RuntimeError, OSError):
+                                    print("Could not play alert sound.")
                     else:
                         status = "Checking identity..."
                         color = (0, 165, 255)
@@ -863,10 +1528,15 @@ def generate_frames():
 
             expired = [
                 track_id for track_id, track in tracks.items()
-                if current_time - track["last_seen"] > TRACK_TIMEOUT
+                if current_time - track["last_seen"] > ABSENCE_GRACE_SECONDS
             ]
             for track_id in expired:
-                del tracks[track_id]
+                try:
+                    end_tracking_session(tracks[track_id])
+                except Exception as error:
+                    print("Could not save ended session; camera continues:", error)
+                finally:
+                    del tracks[track_id]
 
             if camera_stop_event.is_set():
                 break
@@ -883,10 +1553,27 @@ def generate_frames():
             time.sleep(0.04)
 
     finally:
-        if camera is not None:
-            camera.release()
-        camera_lock.release()
-        print("Camera released.")
+        # Session persistence must never prevent camera cleanup. A file-write
+        # error while ending a session must not leave camera_lock permanently held.
+        try:
+            if "tracks" in locals():
+                for track in tracks.values():
+                    try:
+                        end_tracking_session(track)
+                    except Exception as error:
+                        print("Could not finalize tracking session:", error)
+        finally:
+            # Always attempt to release the physical camera, then always release
+            # the lock even if OpenCV raises while releasing the device.
+            try:
+                if camera is not None:
+                    try:
+                        camera.release()
+                    except Exception as error:
+                        print("Camera release raised an error:", error)
+            finally:
+                camera_lock.release()
+                print("Camera released.")
 
 
 @app.get("/camera-stream")
